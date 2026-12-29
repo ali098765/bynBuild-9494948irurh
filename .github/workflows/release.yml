@@ -1,0 +1,425 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for manual test builds (does not create a GitHub Release)'
+        required: false
+        default: 'v0.0.0-dev'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Extract clean semver for --build-name (digits and dots only) and keep
+  # the full tag for artifact names.
+  TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.version || 'v0.0.0-dev' }}
+  # Where crash reports go, our relay's address (docs/CRASHES.md C6). Empty:
+  # the apps catch and send nothing.
+  CRASH_REPORTS: ''
+
+jobs:
+  verify:
+    name: Analyze & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux native-asset build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev libx11-dev libxi-dev
+      - uses: subosito/flutter-action@v2.24.0
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+      - name: The version and its notes are ready
+        # A tag's only: found here, not after the builds
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          name="${TAG_NAME#v}"; name="${name%%-*}"
+          grep -q "^version: $name+" pubspec.yaml ||
+            { echo "::error::pubspec.yaml's version isn't $name"; exit 1; }
+          test -s "docs/releases/v$name.md" ||
+            { echo "::error::docs/releases/v$name.md is missing"; exit 1; }
+
+  android:
+    name: Build Android (APKs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2.24.0
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - name: Compute build version
+        id: ver
+        shell: bash
+        run: |
+          raw="${TAG_NAME#v}"
+          echo "name=${raw%%-*}" >> "$GITHUB_OUTPUT"
+          echo "number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+      - name: Set up release signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          # Every release must be signed with the same key, or Android won't
+          # install it over the last one. The Gradle build fails in CI without it.
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD secrets are missing"
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          {
+            echo "storeFile=$RUNNER_TEMP/release.jks"
+            echo "storePassword=$KEYSTORE_PASSWORD"
+            echo "keyAlias=cinemakom"
+            echo "keyPassword=$KEYSTORE_PASSWORD"
+          } > android/key.properties
+      - run: flutter pub get
+      - name: Build APKs
+        shell: bash
+        run: >-
+          flutter build apk --release --split-per-abi
+          --build-name="${{ steps.ver.outputs.name }}"
+          --build-number="${{ steps.ver.outputs.number }}"
+          ${CRASH_REPORTS:+"--dart-define=CRASH_REPORTS=$CRASH_REPORTS"}
+      - name: Stage APKs
+        shell: bash
+        run: |
+          mkdir -p dist
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            cp "build/app/outputs/flutter-apk/app-${abi}-release.apk" \
+              "dist/cinemakom-${TAG_NAME}-android-${abi}.apk"
+          done
+      - name: Check the version codes
+        # The same in every APK and above every older release's, or people
+        # can't update or change APK without uninstalling. The number comes
+        # from this workflow's run count, which a new file name starts again.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tool/check_version_codes.sh --published dist/*.apk
+      - name: Check no crash test is in them
+        # docs/CRASHES.md §7: test builds can crash themselves on purpose.
+        run: tool/check_no_crash_test.sh dist/*.apk
+      - name: Check they hold only what Android uses
+        # docs/OPTIMIZATION.md Z3
+        run: tool/check_contents.py dist/*.apk
+      - name: Keep what makes crash reports readable
+        # docs/CRASHES.md C7. Fails unless it's exactly these APKs'.
+        run: tool/crash_symbols.py pack symbols/android-symbols.zip dist/*.apk
+      - uses: actions/upload-artifact@v4
+        # Not release-*, so never published
+        with:
+          name: android-symbols
+          path: symbols/android-symbols.zip
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 0
+      - name: Upload it to Sentry
+        # A release that sends reports nobody can read must not go out.
+        if: env.CRASH_REPORTS != ''
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+        run: tool/crash_symbols.py upload symbols/android-symbols.zip
+      - name: Test the start record (Kotlin)
+        run: cd android && ./gradlew -q :app:testDebugUnitTest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    # The AppImage, the only Linux package (docs/PACKAGING.md §3), built in
+    # Ubuntu 24.04 (linux/appimage/Dockerfile), and its install script.
+    name: Build Linux (AppImage)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make room for the build image
+        # It's ~6.5 GB (FFmpeg, mpv, Flutter), and buildx keeps a second
+        # copy while loading it. The runner's preinstalled SDKs we don't use
+        # take ~25 GB.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Flutter version
+        id: flutter
+        run: echo "version=$(jq -r .flutter .fvmrc)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        # Cached between runs: FFmpeg and mpv only build again when the
+        # Dockerfile changes.
+        uses: docker/build-push-action@v6
+        with:
+          context: linux/appimage
+          build-args: FLUTTER_VERSION=${{ steps.flutter.outputs.version }}
+          tags: cinemakom-appimage
+          load: true
+          cache-from: type=gha,scope=appimage
+          cache-to: type=gha,mode=max,scope=appimage
+      - name: Compute build version
+        id: ver
+        shell: bash
+        run: |
+          raw="${TAG_NAME#v}"
+          echo "name=${raw%%-*}" >> "$GITHUB_OUTPUT"
+          echo "number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+      - name: Build the AppImage
+        env:
+          IMAGE: cinemakom-appimage
+        run: >-
+          tool/build_appimage.sh -o dist --symbols symbols --label "$TAG_NAME" --
+          --build-name="${{ steps.ver.outputs.name }}"
+          --build-number="${{ steps.ver.outputs.number }}"
+          ${CRASH_REPORTS:+"--dart-define=CRASH_REPORTS=$CRASH_REPORTS"}
+      - name: Check no crash test is in it
+        # docs/CRASHES.md §7: test builds can crash themselves on purpose.
+        run: tool/check_no_crash_test.sh dist/*.AppImage
+      - name: Check it holds only what Linux uses
+        # docs/OPTIMIZATION.md Z3
+        run: tool/check_contents.py dist/*.AppImage
+      - uses: actions/upload-artifact@v4
+        # What makes its crash reports readable (docs/CRASHES.md C7). Not
+        # release-*, so never published
+        with:
+          name: linux-symbols
+          path: symbols/linux-symbols.zip
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 0
+      - name: Upload it to Sentry
+        # A release that sends reports nobody can read must not go out.
+        if: env.CRASH_REPORTS != ''
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+        run: tool/crash_symbols.py upload symbols/linux-symbols.zip
+      - name: Add the install script
+        run: cp linux/appimage/install.sh dist/install.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2.24.0
+        with:
+          flutter-version-file: .fvmrc
+          cache: true
+      - name: Compute build version
+        id: ver
+        shell: pwsh
+        run: |
+          $raw = $env:TAG_NAME -replace '^v', ''
+          $name = ($raw -split '-')[0]
+          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "number=$env:GITHUB_RUN_NUMBER" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - run: flutter pub get
+      - run: >-
+          flutter build windows --release
+          --build-name="${{ steps.ver.outputs.name }}"
+          --build-number="${{ steps.ver.outputs.number }}"
+      - name: Verify bundled runtime and libmpv DLLs
+        shell: pwsh
+        run: |
+          $release = "build/windows/x64/runner/Release"
+          foreach ($file in @("cinemakom.exe", "libmpv-2.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+            if (-not (Test-Path "$release/$file")) {
+              throw "Missing required release file: $release/$file"
+            }
+          }
+      - name: Check it holds only what Windows uses
+        # docs/OPTIMIZATION.md Z3
+        shell: bash
+        run: python tool/check_contents.py build/windows/x64/runner/Release
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive `
+            -Path "build/windows/x64/runner/Release/*" `
+            -DestinationPath "dist/cinemakom-$($env:TAG_NAME)-windows-x64.zip" `
+            -Force
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $isccPaths = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $isccPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $hasArabic = $iscc -and (Test-Path (Join-Path (Split-Path $iscc) "Languages\Arabic.isl"))
+          if (-not $hasArabic) {
+            choco upgrade innosetup --yes --no-progress
+            $iscc = $isccPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "Inno Setup (ISCC.exe) not found after installation"
+          }
+          & $iscc `
+            "/DMyAppVersion=${{ steps.ver.outputs.name }}" `
+            "/DSourceDir=$PWD\build\windows\x64\runner\Release" `
+            "/DOutputDir=$PWD\dist" `
+            "/DOutputBaseFilename=cinemakom-$($env:TAG_NAME)-windows-x64-setup" `
+            windows\packaging\cinemakom.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+      - name: Update test, from the releases people have
+        # Before the smoke test: it wants a PC without Cinemakom. Bash stops
+        # at the first that fails, PowerShell wouldn't.
+        shell: bash
+        run: |
+          for from in v3.1.0 v3.0.2 v3.0.1 v3.0.0 v2.0.0; do
+            python tool/update_test.py --from "$from" \
+              --to "dist/cinemakom-$TAG_NAME-windows-x64-setup.exe" \
+              --expect "${{ steps.ver.outputs.name }}" --shots "update-test/$from"
+          done
+      - uses: actions/upload-artifact@v4
+        # Its screenshots and logs; not release-*, so never published
+        if: always()
+        with:
+          name: windows-update-test
+          path: update-test
+          if-no-files-found: ignore
+      - name: Smoke test installer
+        shell: pwsh
+        run: |
+          $setup = "$PWD\dist\cinemakom-$($env:TAG_NAME)-windows-x64-setup.exe"
+          $installDir = "$env:LOCALAPPDATA\Programs\Cinemakom"
+          $exe = "$installDir\cinemakom.exe"
+          $unins = "$installDir\unins000.exe"
+
+          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Silent install failed with exit code $($p.ExitCode)" }
+          if (-not (Test-Path $exe)) { throw "Installed executable missing: $exe" }
+          if (-not (Test-Path "$installDir\vcruntime140_1.dll")) { throw "Bundled vcruntime140_1.dll missing" }
+
+          $app = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 5
+          if ($app.HasExited) { throw "Cinemakom exited early with code $($app.ExitCode)" }
+          $app.CloseMainWindow() | Out-Null
+          if (-not $app.WaitForExit(5000)) { $app.Kill() }
+
+          $u = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($u.ExitCode)" }
+          if (Test-Path $exe) { throw "Executable still exists after uninstall: $exe" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+          if-no-files-found: error
+
+  windows-sources:
+    # The source of the Windows libmpv-2.dll (mpv and FFmpeg are GPL):
+    # exactly what windows/packaging/libmpv-sources.lock.json names
+    # (docs/PACKAGING.md §4).
+    name: Windows libmpv sources
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and pack them
+        run: |
+          mkdir -p dist
+          python3 tool/windows_libmpv_sources.py fetch \
+            --lock windows/packaging/libmpv-sources.lock.json \
+            --cmake windows/CMakeLists.txt --label "$TAG_NAME" \
+            --out "dist/cinemakom-${TAG_NAME}-windows-x64-sources.tar.zst"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-sources
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, android, linux, windows, windows-sources]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write       # attest: proves to Sigstore it's this workflow
+      attestations: write   # attest: saves it in the repository
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release notes
+        # The website first: it picks the right file for a device. Then what's
+        # new, written by hand for this version: most work isn't in a pull
+        # request, so GitHub's generated list alone would miss it.
+        run: |
+          {
+            echo "**Download:** pick your device at https://cinemakom.com/en/ (بالعربية: https://cinemakom.com/). On a TV, type \`cinemakom.com/tv\`. iPhone, iPad and Mac: https://watch.cinemakom.com in the browser."
+            echo
+            cat "docs/releases/${TAG_NAME%%-*}.md"
+          } > "$RUNNER_TEMP/notes.md"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Attest where the files were built
+        # A signed, public record that this workflow built exactly these
+        # files, with no key of ours to keep (docs/PACKAGING.md §3).
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/*
+      - name: Upload to a draft
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          # Published below, once every file is there: the only order GitHub's
+          # immutable releases allow, prereleases included.
+          draft: true
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          # Put before GitHub's generated list
+          body_path: ${{ runner.temp }}/notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+      - name: Publish it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST: ${{ !contains(github.ref_name, '-') }}
+        run: gh release edit "$TAG_NAME" --draft=false --latest="$LATEST"
+      - name: Update the website
+        # The site shows the latest release's install steps, so it rebuilds
+        # now rather than at its own check, up to 6 hours later. Same hook
+        # as the site repo's RENDER_DEPLOY_HOOK secret.
+        if: ${{ !contains(github.ref_name, '-') }}   # prereleases don't change the site
+        continue-on-error: true                       # a failed ping never fails a release
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: curl -fsS -X POST "$HOOK" > /dev/null
